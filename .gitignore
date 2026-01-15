@@ -1,0 +1,44 @@
+# Binaries
+/traffic-guard
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Build output
+/build/
+/dist/
+
+# Test binaries
+*.test
+
+# Coverage
+*.out
+*.prof
+coverage.html
+coverage.txt
+
+# Data directory (contains runtime traffic data)
+/data/
+
+# Old data file location (deprecated)
+traffic_data.json
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Temporary files
+/tmp/
+test_*.go
+test_*.json

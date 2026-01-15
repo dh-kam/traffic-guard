@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/**'
+      - '!.github/workflows/release.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-version:
+    name: Prepare Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_exists: ${{ steps.check.outputs.exists }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate next version
+        id: version
+        run: |
+          # Get latest tag matching pattern v*.*.
+          LATEST_TAG=$(git tag -l 'v*.*.*-*.*' --sort=-v:refname | head -n 1)
+          
+          if [ -z "$LATEST_TAG" ]; then
+            # No tags exist, start with v1.0.0
+            MAJOR=1
+            MINOR=0
+            REV=0
+          else
+            # Parse existing tag (e.g., v1.0.0-202601.1)
+            MAJOR=$(echo "$LATEST_TAG" | sed -E 's/^v([0-9]+)\..*/\1/')
+            MINOR=$(echo "$LATEST_TAG" | sed -E 's/^v[0-9]+\.([0-9]+)\..*/\1/')
+            REV=$(echo "$LATEST_TAG" | sed -E 's/^v[0-9]+\.[0-9]+\.([0-9]+)-.*/\1/')
+          fi
+          
+          # Generate current year-month
+          YEARMONTH=$(date +'%Y%m')
+          
+          if [ -z "$LATEST_TAG" ]; then
+            # First release
+            SEQ=1
+          else
+            # Extract year-month and sequence from latest tag
+            PREV_YEARMONTH=$(echo "$LATEST_TAG" | sed -E 's/^v[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)\..*/\1/')
+            PREV_SEQ=$(echo "$LATEST_TAG" | sed -E 's/^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.([0-9]+)/\1/')
+            
+            if [ "$YEARMONTH" = "$PREV_YEARMONTH" ]; then
+              # Same month, increment sequence
+              SEQ=$((PREV_SEQ + 1))
+            else
+              # New month, reset sequence
+              SEQ=1
+            fi
+          fi
+          
+          VERSION="v${MAJOR}.${MINOR}.${REV}-${YEARMONTH}.${SEQ}"
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "📦 Next version: $VERSION"
+
+      - name: Check if version exists
+        id: check
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if git rev-parse "$VERSION" >/dev/null 2>&1; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+            echo "⚠️  Tag $VERSION already exists"
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "✅ Tag $VERSION is available"
+          fi
+
+  build-and-release:
+    name: Build and Release
+    runs-on: ubuntu-latest
+    needs: prepare-version
+    if: needs.prepare-version.outputs.version_exists == 'false'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+          cache: true
+
+      - name: Run tests
+        run: go test -v ./...
+
+      - name: Build all release binaries
+        env:
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+        run: |
+          make linux-amd64-release
+          make linux-arm64-release
+
+      - name: Create release archives
+        env:
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+        run: |
+          mkdir -p release
+          
+          # Linux AMD64
+          cd build/linux-amd64/release
+          tar -czf ../../../release/traffic-guard-${VERSION}-linux-amd64.tar.gz traffic-guard
+          cd ../../..
+          
+          # Linux ARM64
+          cd build/linux-arm64/release
+          tar -czf ../../../release/traffic-guard-${VERSION}-linux-arm64.tar.gz traffic-guard
+          cd ../../..
+          
+          # Generate SHA256 checksums
+          cd release
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          cd ..
+
+      - name: Generate release notes
+        id: notes
+        env:
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+        run: |
+          LATEST_TAG=$(git tag -l 'v*.*.*-*.*' --sort=-v:refname | head -n 1)
+          
+          if [ -z "$LATEST_TAG" ]; then
+            # First release - use all commits
+            COMMITS=$(git log --pretty=format:"- %s (%h)" --no-merges)
+          else
+            # Get commits since last tag
+            COMMITS=$(git log ${LATEST_TAG}..HEAD --pretty=format:"- %s (%h)" --no-merges)
+          fi
+          
+          # Create release notes
+          cat > release-notes.md <<EOF
+          ## Traffic Guard ${VERSION}
+          
+          ### Changes
+          ${COMMITS}
+          
+          ### Download
+          
+          **Linux AMD64:**
+          \`\`\`bash
+          curl -LO https://github.com/${{ github.repository }}/releases/download/${VERSION}/traffic-guard-${VERSION}-linux-amd64.tar.gz
+          tar -xzf traffic-guard-${VERSION}-linux-amd64.tar.gz
+          \`\`\`
+          
+          **Linux ARM64:**
+          \`\`\`bash
+          curl -LO https://github.com/${{ github.repository }}/releases/download/${VERSION}/traffic-guard-${VERSION}-linux-arm64.tar.gz
+          tar -xzf traffic-guard-${VERSION}-linux-arm64.tar.gz
+          \`\`\`
+          
+          ### Verification
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+          EOF
+          
+          cat release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ needs.prepare-version.outputs.version }}
+          name: Traffic Guard ${{ needs.prepare-version.outputs.version }}
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+          files: |
+            release/*.tar.gz
+            release/SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts-${{ needs.prepare-version.outputs.version }}
+          path: release/
+          retention-days: 90
