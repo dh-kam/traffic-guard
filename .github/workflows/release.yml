@@ -104,8 +104,8 @@ jobs:
         env:
           VERSION: ${{ needs.prepare-version.outputs.version }}
         run: |
-          make linux-amd64-release
-          make linux-arm64-release
+          make release-linux-amd64
+          make release-linux-arm64
 
       - name: Create release archives
         env:
