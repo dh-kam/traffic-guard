@@ -4,7 +4,10 @@
 echo "========================================="
 echo "🚨 TRAFFIC THRESHOLD EXCEEDED!"
 echo "Current Time: $(date)"
-echo "Current TX: $CURRENT_TX_GB GB"
+echo "Interface: ${TRAFFIC_INTERFACE:-eth0}"
+echo "Threshold: ${TRAFFIC_THRESHOLD:-N/A}"
+echo "Volume Limit: ${TRAFFIC_VOLUME:-N/A}"
+echo "Current TX (bytes): ${TRAFFIC_GUARD_CURRENT_TX:-0}"
 echo "========================================="
 
 sleep 1

@@ -6,8 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 )
+
+var dataMu sync.RWMutex
 
 // ensureDataDir creates the directory for the data file if it doesn't exist
 func ensureDataDir(dataFile string) error {
@@ -33,6 +36,13 @@ type TrafficData struct {
 }
 
 func LoadData(dataFile string) (*TrafficData, error) {
+	dataMu.RLock()
+	defer dataMu.RUnlock()
+
+	return loadDataNoLock(dataFile)
+}
+
+func loadDataNoLock(dataFile string) (*TrafficData, error) {
 	file, err := os.ReadFile(dataFile)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -54,13 +64,57 @@ func LoadData(dataFile string) (*TrafficData, error) {
 	return &data, nil
 }
 
+func writeDataAtomic(dataFile string, content []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dataFile)
+	if dir == "" {
+		dir = "."
+	}
+
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(dataFile)+".tmp-*")
+	if err != nil {
+		return err
+	}
+
+	tmpName := tmpFile.Name()
+	removeTmp := true
+	defer func() {
+		if removeTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmpFile.Write(content); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dataFile); err != nil {
+		return err
+	}
+
+	removeTmp = false
+	return nil
+}
+
 func SaveRecord(dataFile string, record TrafficRecord, systemBytes uint64, measuredTime time.Time) error {
 	// Ensure data directory exists
 	if err := ensureDataDir(dataFile); err != nil {
 		return err
 	}
-	
-	data, err := LoadData(dataFile)
+
+	dataMu.Lock()
+	defer dataMu.Unlock()
+
+	data, err := loadDataNoLock(dataFile)
 	if err != nil {
 		return err
 	}
@@ -71,7 +125,13 @@ func SaveRecord(dataFile string, record TrafficRecord, systemBytes uint64, measu
 
 	// Check if we need to compact (day or month changed)
 	shouldCompact := false
-	currentDay := measuredTime.Truncate(24 * time.Hour)
+	currentDay := time.Date(
+		measuredTime.Year(),
+		measuredTime.Month(),
+		measuredTime.Day(),
+		0, 0, 0, 0,
+		measuredTime.Location(),
+	)
 
 	if data.LastCompactionDay.IsZero() {
 		// First time - set initial compaction day
@@ -103,7 +163,7 @@ func SaveRecord(dataFile string, record TrafficRecord, systemBytes uint64, measu
 		return err
 	}
 
-	return os.WriteFile(dataFile, jsonData, 0644)
+	return writeDataAtomic(dataFile, jsonData, 0644)
 }
 
 func SaveBaseline(dataFile string, systemBytes uint64, measuredTime time.Time) error {
@@ -111,7 +171,10 @@ func SaveBaseline(dataFile string, systemBytes uint64, measuredTime time.Time) e
 	if err := ensureDataDir(dataFile); err != nil {
 		return err
 	}
-	
+
+	dataMu.Lock()
+	defer dataMu.Unlock()
+
 	data := &TrafficData{
 		Records:           []TrafficRecord{},
 		LastSystemBytes:   systemBytes,
@@ -124,7 +187,7 @@ func SaveBaseline(dataFile string, systemBytes uint64, measuredTime time.Time) e
 		return err
 	}
 
-	return os.WriteFile(dataFile, jsonData, 0644)
+	return writeDataAtomic(dataFile, jsonData, 0644)
 }
 
 // CompactRecords aggregates old records to reduce data size

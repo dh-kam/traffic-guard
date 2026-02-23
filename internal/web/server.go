@@ -1,9 +1,14 @@
 package web
 
 import (
+	"fmt"
+	"html"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,15 +24,16 @@ var (
 	wsBroadcast = make(chan interface{})
 	wsUpgrader  = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
-			return true // Allow all origins in development
+			return isAllowedWebSocketOrigin(r)
 		},
 	}
-	globalDataFile      string
-	globalInterface     string
-	globalThreshold     float64
-	globalVolume        uint64
-	globalThresholdOnce bool
-	globalSlackEnabled  bool
+	globalDataFile       string
+	globalInterface      string
+	globalThreshold      float64
+	globalVolume         uint64
+	globalActionsLogFile string
+	globalThresholdOnce  bool
+	globalSlackEnabled   bool
 )
 
 type ChartDataPoint struct {
@@ -41,32 +47,71 @@ func StartServer(addr, dataFile, iface string, threshold float64, volume uint64,
 	globalInterface = iface
 	globalThreshold = threshold
 	globalVolume = volume
+	dataDir := filepath.Dir(dataFile)
+	if dataDir == "." || dataDir == "" {
+		dataDir = "data"
+	}
+	globalActionsLogFile = filepath.Join(dataDir, "actions.log")
 	globalThresholdOnce = false
 	globalSlackEnabled = slackEnabled
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.Default()
 
-	r.GET("/", serveIndex)
-	r.GET("/api/traffic", getTrafficData)
-	r.GET("/api/daily", getDailyTrafficData)
-	r.GET("/api/stats", getStats)
-	r.GET("/api/recent", getRecentRecords)
-	r.GET("/api/actions-log", getActionsLog)
-	r.GET("/ws", handleWebSocket)
+	// Initialize Authentication
+	InitAuth()
+	RegisterAuthRoutes(r)
 
-	// Serve static files from resources directory
-	r.Static("/resources", "./resources")
+	// Protected routes
+	protected := r.Group("/")
+	protected.Use(AuthMiddleware())
+	{
+		protected.GET("/", serveIndex)
+		protected.GET("/api/traffic", getTrafficData)
+		protected.GET("/api/daily", getDailyTrafficData)
+		protected.GET("/api/stats", getStats)
+		protected.GET("/api/recent", getRecentRecords)
+		protected.GET("/api/actions-log", getActionsLog)
+		protected.GET("/ws", handleWebSocket)
+
+		// Serve static files from resources directory
+		protected.Static("/resources", "./resources")
+	}
 
 	// Start WebSocket broadcast goroutine
 	go handleBroadcast()
 
 	log.Printf("Starting web server on %s", addr)
+	if AuthEnabled {
+		log.Println("🔒 Authentication is ENABLED")
+	} else {
+		log.Println("⚠️  Authentication is DISABLED - dashboard is publicly accessible")
+	}
 	return r.Run(addr)
 }
 
 func serveIndex(c *gin.Context) {
+	// Get user info if auth is enabled
+	var userInfoHTML string
+	if AuthEnabled {
+		user := GetCurrentUser(c)
+		if user != nil {
+			safeUserName := html.EscapeString(user.Name)
+			providerIcon := "🔑"
+			if user.Provider == "github" {
+				providerIcon = "🐙"
+			} else if user.Provider == "google" {
+				providerIcon = "🔵"
+			}
+			userInfoHTML = fmt.Sprintf(`
+            <div style="position: fixed; top: 20px; right: 20px; background: rgba(255, 255, 255, 0.95); padding: 12px 20px; border-radius: 30px; box-shadow: 0 4px 12px rgba(0,0,0,0.15); display: flex; align-items: center; gap: 12px; font-size: 14px; z-index: 1000;">
+                    <span>%s %s</span>
+                    <a href="/logout" style="background: #e53e3e; color: white; padding: 6px 16px; border-radius: 20px; text-decoration: none; font-size: 13px; font-weight: 600; transition: all 0.2s;">Logout</a>
+            </div>`, providerIcon, safeUserName)
+		}
+	}
+
 	html := `<!DOCTYPE html>
-<html lang="ko">
+<html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -341,7 +386,7 @@ func serveIndex(c *gin.Context) {
             
             let html = '';
             recentRecords.forEach((record, index) => {
-                const time = new Date(record.end_time).toLocaleString('ko-KR', {
+                const time = new Date(record.end_time).toLocaleString('en-US', {
                     month: '2-digit',
                     day: '2-digit',
                     hour: '2-digit',
@@ -705,8 +750,11 @@ func serveIndex(c *gin.Context) {
 </body>
 </html>`
 
-	c.Header("Content-Type", "text/html; charset=utf-8")
-	c.String(http.StatusOK, html)
+	if userInfoHTML != "" {
+		html = strings.Replace(html, "<body>", "<body>"+userInfoHTML, 1)
+	}
+
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(html))
 }
 
 func getTrafficData(c *gin.Context) {
@@ -829,7 +877,9 @@ func getStats(c *gin.Context) {
 	var totalBytes uint64
 	var monthBytes uint64
 	var todayBytes uint64
+	var totalRecords int
 	var lastUpdate string
+	var lastRecordEnd time.Time
 
 	for _, record := range data.Records {
 		// Only count records for the monitored interface
@@ -837,6 +887,7 @@ func getStats(c *gin.Context) {
 			continue
 		}
 
+		totalRecords++
 		totalBytes += record.BytesSent
 		if record.StartTime.After(monthStart) || record.StartTime.Equal(monthStart) {
 			monthBytes += record.BytesSent
@@ -844,17 +895,19 @@ func getStats(c *gin.Context) {
 		if record.StartTime.After(todayStart) || record.StartTime.Equal(todayStart) {
 			todayBytes += record.BytesSent
 		}
+		if record.EndTime.After(lastRecordEnd) {
+			lastRecordEnd = record.EndTime
+		}
 	}
 
-	if len(data.Records) > 0 {
-		lastRecord := data.Records[len(data.Records)-1]
-		lastUpdate = lastRecord.EndTime.Format("01/02 15:04")
+	if !lastRecordEnd.IsZero() {
+		lastUpdate = lastRecordEnd.Format("01/02 15:04")
 	} else {
 		lastUpdate = "N/A"
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"total_records": len(data.Records),
+		"total_records": totalRecords,
 		"total_bytes":   totalBytes,
 		"month_bytes":   monthBytes,
 		"today_bytes":   todayBytes,
@@ -872,13 +925,21 @@ func getRecentRecords(c *gin.Context) {
 		return
 	}
 
+	// Filter by monitored interface for consistency with dashboard stats.
+	filteredRecords := make([]storage.TrafficRecord, 0, len(data.Records))
+	for _, record := range data.Records {
+		if record.Interface == globalInterface {
+			filteredRecords = append(filteredRecords, record)
+		}
+	}
+
 	// Get last 5 records
-	start := len(data.Records) - 5
+	start := len(filteredRecords) - 5
 	if start < 0 {
 		start = 0
 	}
 
-	recentRecords := data.Records[start:]
+	recentRecords := append([]storage.TrafficRecord(nil), filteredRecords[start:]...)
 
 	// Reverse to show most recent first
 	for i, j := 0, len(recentRecords)-1; i < j; i, j = i+1, j-1 {
@@ -986,7 +1047,10 @@ func NotifyDataUpdate() {
 }
 
 func getActionsLog(c *gin.Context) {
-	logFile := "data/actions.log"
+	logFile := globalActionsLogFile
+	if logFile == "" {
+		logFile = filepath.Join("data", "actions.log")
+	}
 
 	// Check if log file exists
 	if _, err := os.Stat(logFile); os.IsNotExist(err) {
@@ -1010,4 +1074,22 @@ func getActionsLog(c *gin.Context) {
 		"exists":  true,
 		"content": string(content),
 	})
+}
+
+func isAllowedWebSocketOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		// Allow non-browser clients that do not send Origin.
+		return true
+	}
+
+	originURL, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if originURL.Scheme != "http" && originURL.Scheme != "https" {
+		return false
+	}
+
+	return strings.EqualFold(originURL.Host, r.Host)
 }

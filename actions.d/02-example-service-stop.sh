@@ -5,6 +5,6 @@ echo "Example: Would stop service here"
 # Uncomment to actually stop a service:
 # systemctl stop nginx
 # systemctl stop apache2
-echo "docker stop my-service-container
-echo 
+echo "docker stop my-service-container"
+echo
 echo "✓ Service stopped successfully"

@@ -167,7 +167,7 @@ Options available for all commands:
 
 - `--interface <name>`: Network interface to monitor (default: `eth0`)
 - `--interval <duration>`: Measurement interval (default: `1m`, examples: `5m`, `30s`)
-- `--data-file <path>`: Data file path (default: `traffic_data.json`)
+- `--data-file <path>`: Data file path (default: `data/traffic.json`)
 - `--actions-dir <path>`: Action scripts directory (default: `actions.d`)
 - `--threshold <float>`: Traffic threshold (0.0-1.0, env: `TRAFFIC_THRESHOLD`)
 - `--volume <size>`: Monthly maximum traffic (examples: `5T`, `500G`, env: `TRAFFIC_VOLUME`)
@@ -247,7 +247,7 @@ Query only this month's cumulative traffic:
 
 ## Data Format
 
-Data is stored in `traffic_data.json` in the following format:
+Data is stored in `data/traffic.json` by default in the following format:
 
 ```json
 {

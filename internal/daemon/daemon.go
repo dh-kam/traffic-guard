@@ -25,6 +25,7 @@ type Daemon struct {
 	threshold       float64
 	volume          uint64
 	actionsExecuted bool
+	lastActionMonth time.Month
 }
 
 func New(iface, interval, dataFile, actionsDir string, threshold float64, volumeStr string) *Daemon {
@@ -169,6 +170,13 @@ func (d *Daemon) checkThreshold() error {
 		float64(monthBytes)/(1024*1024*1024),
 		float64(d.volume)/(1024*1024*1024))
 
+	// Reset actionsExecuted if month has changed since last action
+	currentMonth := now.Month()
+	if d.actionsExecuted && d.lastActionMonth != currentMonth {
+		d.actionsExecuted = false
+		log.Printf("Month changed (%s -> %s), resetting action execution flag", d.lastActionMonth, currentMonth)
+	}
+
 	// Execute actions if threshold exceeded
 	if currentRatio >= d.threshold {
 		log.Printf("⚠️  THRESHOLD EXCEEDED: %.2f%% >= %.2f%%", currentRatio*100, d.threshold*100)
@@ -179,7 +187,8 @@ func (d *Daemon) checkThreshold() error {
 				return fmt.Errorf("failed to execute actions: %w", err)
 			}
 			d.actionsExecuted = true
-			log.Printf("✓ Actions executed. Will not execute again until program restart.")
+			d.lastActionMonth = currentMonth
+			log.Printf("✓ Actions executed. Will not execute again until program restart or next month.")
 		} else {
 			log.Printf("Actions already executed, skipping.")
 		}
@@ -208,8 +217,14 @@ func (d *Daemon) executeActions(currentTxBytes uint64) error {
 	}
 
 	// Create log file in data directory
-	logFile := "data/actions.log"
-	ensureDataDir()
+	dataDir := filepath.Dir(d.dataFile)
+	if dataDir == "." || dataDir == "" {
+		dataDir = "data"
+	}
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		log.Printf("Warning: Failed to ensure data directory: %v", err)
+	}
+	logFile := filepath.Join(dataDir, "actions.log")
 
 	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
@@ -300,14 +315,6 @@ func (d *Daemon) executeActions(currentTxBytes uint64) error {
 		f.WriteString(completionMsg)
 	}
 
-	return nil
-}
-
-func ensureDataDir() error {
-	dir := "data"
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		return os.MkdirAll(dir, 0755)
-	}
 	return nil
 }
 
