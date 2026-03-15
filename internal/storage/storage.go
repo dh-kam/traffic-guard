@@ -74,11 +74,15 @@ func writeDataAtomic(dataFile string, content []byte, perm os.FileMode) error {
 	}()
 
 	if _, err := tmpFile.Write(content); err != nil {
-		_ = tmpFile.Close()
+		if closeErr := tmpFile.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close temp file after write error: %v", closeErr)
+		}
 		return err
 	}
 	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
+		if closeErr := tmpFile.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close temp file after sync error: %v", closeErr)
+		}
 		return err
 	}
 	if err := tmpFile.Close(); err != nil {

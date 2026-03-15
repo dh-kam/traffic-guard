@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -318,13 +319,17 @@ func createBackupEntry(path, backupID string) (BackupEntry, error) {
 	hasher := sha256.New()
 	n, err := io.Copy(dst, io.TeeReader(src, hasher))
 	if err != nil {
-		_ = dst.Close()
+		if closeErr := dst.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close backup file after copy error: %v", closeErr)
+		}
 		return BackupEntry{}, err
 	}
 	entry.BackupChecksum = hex.EncodeToString(hasher.Sum(nil))
 	entry.BackupSize = n
 	if err := dst.Sync(); err != nil {
-		_ = dst.Close()
+		if closeErr := dst.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close backup file after sync error: %v", closeErr)
+		}
 		return BackupEntry{}, err
 	}
 	if err := dst.Close(); err != nil {
@@ -448,11 +453,15 @@ func restoreBackupFile(backupPath, originalPath string) error {
 		return err
 	}
 	if _, err := io.Copy(dst, src); err != nil {
-		_ = dst.Close()
+		if closeErr := dst.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close restored file after copy error: %v", closeErr)
+		}
 		return err
 	}
 	if err := dst.Sync(); err != nil {
-		_ = dst.Close()
+		if closeErr := dst.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close restored file after sync error: %v", closeErr)
+		}
 		return err
 	}
 	return dst.Close()

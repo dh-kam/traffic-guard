@@ -187,7 +187,11 @@ func (a *AuthManager) handleGitHubLogin(c *gin.Context) {
 	}
 
 	state := generateStateToken()
-	session, _ := a.sessionStore.Get(c.Request, sessionName)
+	session, err := a.sessionStore.Get(c.Request, sessionName)
+	if err != nil {
+		log.Printf("Warning: failed to get session for OAuth login: %v", err)
+		// Continue with a new session - CookieStore always returns a valid session
+	}
 	session.Values["state"] = state
 	if err := session.Save(c.Request, c.Writer); err != nil {
 		log.Printf("Warning: failed to save session state: %v", err)
@@ -202,7 +206,12 @@ func (a *AuthManager) handleGitHubCallback(c *gin.Context) {
 		return
 	}
 
-	session, _ := a.sessionStore.Get(c.Request, sessionName)
+	session, err := a.sessionStore.Get(c.Request, sessionName)
+	if err != nil {
+		log.Printf("Warning: failed to get session for OAuth callback: %v", err)
+		c.String(http.StatusBadRequest, "Invalid session")
+		return
+	}
 	savedState, _ := session.Values["state"].(string)
 	state := c.Query("state")
 	if state != savedState {
@@ -262,7 +271,11 @@ func (a *AuthManager) handleGoogleLogin(c *gin.Context) {
 	}
 
 	state := generateStateToken()
-	session, _ := a.sessionStore.Get(c.Request, sessionName)
+	session, err := a.sessionStore.Get(c.Request, sessionName)
+	if err != nil {
+		log.Printf("Warning: failed to get session for OAuth login: %v", err)
+		// Continue with a new session - CookieStore always returns a valid session
+	}
 	session.Values["state"] = state
 	if err := session.Save(c.Request, c.Writer); err != nil {
 		log.Printf("Warning: failed to save session state: %v", err)
@@ -277,7 +290,12 @@ func (a *AuthManager) handleGoogleCallback(c *gin.Context) {
 		return
 	}
 
-	session, _ := a.sessionStore.Get(c.Request, sessionName)
+	session, err := a.sessionStore.Get(c.Request, sessionName)
+	if err != nil {
+		log.Printf("Warning: failed to get session for OAuth callback: %v", err)
+		c.String(http.StatusBadRequest, "Invalid session")
+		return
+	}
 	savedState, _ := session.Values["state"].(string)
 	state := c.Query("state")
 	if state != savedState {
@@ -333,7 +351,11 @@ func (a *AuthManager) handleLogout(c *gin.Context) {
 		return
 	}
 
-	session, _ := a.sessionStore.Get(c.Request, sessionName)
+	session, err := a.sessionStore.Get(c.Request, sessionName)
+	if err != nil {
+		log.Printf("Warning: failed to get session for logout: %v", err)
+		// Continue with redirect anyway
+	}
 	session.Values["user"] = nil
 	session.Options.MaxAge = -1
 	if err := session.Save(c.Request, c.Writer); err != nil {
