@@ -4,17 +4,12 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"os/signal"
-	"path/filepath"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
-	"github.com/dh-kam/traffic-guard/internal/monitor"
 	"github.com/dh-kam/traffic-guard/internal/storage"
-	"github.com/dh-kam/traffic-guard/internal/web"
+	"github.com/dh-kam/traffic-guard/internal/units"
 )
 
 type Daemon struct {
@@ -24,22 +19,44 @@ type Daemon struct {
 	actionsDir      string
 	threshold       float64
 	volume          uint64
+	statsReader     TrafficMetricsReader
+	repository      TrafficRepository
+	actionExecutor  ActionExecutor
 	actionsExecuted bool
 	lastActionMonth time.Month
+	updateNotifier  func()
 }
 
 func New(iface, interval, dataFile, actionsDir string, threshold float64, volumeStr string) *Daemon {
+	d, err := NewWithDependencies(iface, interval, dataFile, actionsDir, threshold, volumeStr, nil, nil, nil)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	return d
+}
+
+func NewWithDependencies(iface, interval, dataFile, actionsDir string, threshold float64, volumeStr string, reader TrafficMetricsReader, repository TrafficRepository, actionExecutor ActionExecutor) (*Daemon, error) {
 	duration, err := time.ParseDuration(interval)
 	if err != nil {
-		log.Fatalf("Invalid interval format: %v", err)
+		return nil, fmt.Errorf("invalid interval format: %w", err)
 	}
 
 	var volume uint64
 	if volumeStr != "" {
-		volume, err = parseVolume(volumeStr)
+		volume, err = units.ParseVolume(volumeStr)
 		if err != nil {
-			log.Fatalf("Invalid volume format: %v", err)
+			return nil, fmt.Errorf("invalid volume format: %w", err)
 		}
+	}
+
+	if reader == nil {
+		reader = newTrafficMetricsReader()
+	}
+	if repository == nil {
+		repository = newTrafficRepository()
+	}
+	if actionExecutor == nil {
+		actionExecutor = newActionExecutor()
 	}
 
 	return &Daemon{
@@ -49,12 +66,19 @@ func New(iface, interval, dataFile, actionsDir string, threshold float64, volume
 		actionsDir:      actionsDir,
 		threshold:       threshold,
 		volume:          volume,
+		statsReader:     reader,
+		repository:      repository,
+		actionExecutor:  actionExecutor,
 		actionsExecuted: false,
-	}
+	}, nil
 }
 
 func (d *Daemon) GetVolume() uint64 {
 	return d.volume
+}
+
+func (d *Daemon) SetUpdateNotifier(notify func()) {
+	d.updateNotifier = notify
 }
 
 func (d *Daemon) Run() {
@@ -84,19 +108,19 @@ func (d *Daemon) Run() {
 func (d *Daemon) recordTraffic() error {
 	endTime := time.Now()
 
-	currentSystemBytes, err := monitor.GetInterfaceBytesSent(d.networkIface)
+	currentSystemBytes, err := d.getTrafficReader().ReadTxBytes(d.networkIface)
 	if err != nil {
 		return fmt.Errorf("failed to get bytes sent: %w", err)
 	}
 
-	data, err := storage.LoadData(d.dataFile)
+	data, err := d.getRepository().LoadData(d.dataFile)
 	if err != nil {
 		return fmt.Errorf("failed to load data: %w", err)
 	}
 
 	if data.LastSystemBytes == 0 {
 		log.Printf("[%s] First measurement: initializing baseline (tx_bytes: %d)", d.networkIface, currentSystemBytes)
-		return storage.SaveBaseline(d.dataFile, currentSystemBytes, endTime)
+		return d.getRepository().SaveBaseline(d.dataFile, currentSystemBytes, endTime)
 	}
 
 	var delta uint64
@@ -116,7 +140,7 @@ func (d *Daemon) recordTraffic() error {
 		Interface: d.networkIface,
 	}
 
-	if err := storage.SaveRecord(d.dataFile, record, currentSystemBytes, endTime); err != nil {
+	if err := d.getRepository().SaveRecord(d.dataFile, record, currentSystemBytes, endTime); err != nil {
 		return fmt.Errorf("failed to save record: %w", err)
 	}
 
@@ -128,10 +152,13 @@ func (d *Daemon) recordTraffic() error {
 		float64(delta)/(1024*1024),
 		currentSystemBytes)
 
-	web.NotifyDataUpdate()
+	if d.updateNotifier != nil {
+		d.updateNotifier()
+	}
 
-	if err := d.checkThreshold(); err != nil {
-		log.Printf("Threshold check error: %v", err)
+	if err := d.checkThresholdUsingData(data, record, delta); err != nil {
+		// Action execution failure should be propagated
+		return fmt.Errorf("threshold check failed: %w", err)
 	}
 
 	return nil
@@ -142,25 +169,40 @@ func (d *Daemon) checkThreshold() error {
 		return nil
 	}
 
-	// Calculate current month traffic
-	data, err := storage.LoadData(d.dataFile)
+	data, err := d.getRepository().LoadData(d.dataFile)
 	if err != nil {
 		return err
 	}
 
 	now := time.Now()
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	monthStart := firstDayOfCurrentMonth(now)
+	monthBytes := storage.SumBytesForInterfaceSince(data.Records, d.networkIface, monthStart)
+	return d.checkThresholdFromBytes(now, monthBytes)
+}
 
-	var monthBytes uint64
-	for _, record := range data.Records {
-		// Only count records for the monitored interface
-		if record.Interface != d.networkIface {
-			continue
-		}
+func (d *Daemon) checkThresholdUsingData(data *storage.TrafficData, record storage.TrafficRecord, delta uint64) error {
+	if d.threshold == 0 || d.volume == 0 {
+		return nil
+	}
 
-		if record.StartTime.After(monthStart) || record.StartTime.Equal(monthStart) {
-			monthBytes += record.BytesSent
-		}
+	if data == nil {
+		return nil
+	}
+
+	now := time.Now()
+	monthStart := firstDayOfCurrentMonth(now)
+
+	monthBytes := storage.SumBytesForInterfaceSince(data.Records, d.networkIface, monthStart)
+	if record.Interface == d.networkIface && storage.RecordEndsOnOrAfter(record, monthStart) {
+		monthBytes += delta
+	}
+
+	return d.checkThresholdFromBytes(now, monthBytes)
+}
+
+func (d *Daemon) checkThresholdFromBytes(now time.Time, monthBytes uint64) error {
+	if d.threshold == 0 || d.volume == 0 {
+		return nil
 	}
 
 	currentRatio := float64(monthBytes) / float64(d.volume)
@@ -170,8 +212,8 @@ func (d *Daemon) checkThreshold() error {
 		float64(monthBytes)/(1024*1024*1024),
 		float64(d.volume)/(1024*1024*1024))
 
-	// Reset actionsExecuted if month has changed since last action
 	currentMonth := now.Month()
+	// Reset actionsExecuted if month has changed since last action
 	if d.actionsExecuted && d.lastActionMonth != currentMonth {
 		d.actionsExecuted = false
 		log.Printf("Month changed (%s -> %s), resetting action execution flag", d.lastActionMonth, currentMonth)
@@ -197,167 +239,31 @@ func (d *Daemon) checkThreshold() error {
 	return nil
 }
 
+func firstDayOfCurrentMonth(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+}
+
+func (d *Daemon) getRepository() TrafficRepository {
+	if d.repository == nil {
+		return newTrafficRepository()
+	}
+	return d.repository
+}
+
+func (d *Daemon) getTrafficReader() TrafficMetricsReader {
+	if d.statsReader == nil {
+		return newTrafficMetricsReader()
+	}
+	return d.statsReader
+}
+
+func (d *Daemon) getActionExecutor() ActionExecutor {
+	if d.actionExecutor == nil {
+		return newActionExecutor()
+	}
+	return d.actionExecutor
+}
+
 func (d *Daemon) executeActions(currentTxBytes uint64) error {
-	// Check if actions directory exists
-	if _, err := os.Stat(d.actionsDir); os.IsNotExist(err) {
-		log.Printf("Actions directory not found: %s (skipping actions)", d.actionsDir)
-		return nil
-	}
-
-	// Find *.sh files
-	pattern := filepath.Join(d.actionsDir, "*.sh")
-	scripts, err := filepath.Glob(pattern)
-	if err != nil {
-		return err
-	}
-
-	if len(scripts) == 0 {
-		log.Printf("No action scripts found in %s", d.actionsDir)
-		return nil
-	}
-
-	// Create log file in data directory
-	dataDir := filepath.Dir(d.dataFile)
-	if dataDir == "." || dataDir == "" {
-		dataDir = "data"
-	}
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
-		log.Printf("Warning: Failed to ensure data directory: %v", err)
-	}
-	logFile := filepath.Join(dataDir, "actions.log")
-
-	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		log.Printf("Warning: Failed to open action log file: %v", err)
-		// Continue without logging to file
-	} else {
-		defer f.Close()
-	}
-
-	timestamp := time.Now().Format("2006-01-02 15:04:05")
-	separator := strings.Repeat("=", 80)
-
-	logMsg := fmt.Sprintf("\n%s\n[%s] Threshold exceeded - Executing %d action script(s)\n%s\n",
-		separator, timestamp, len(scripts), separator)
-
-	log.Print(logMsg)
-	if f != nil {
-		f.WriteString(logMsg)
-	}
-
-	// Execute each script
-	for _, script := range scripts {
-		scriptName := filepath.Base(script)
-		startMsg := fmt.Sprintf("\n[%s] >>> Running: %s\n", time.Now().Format("2006-01-02 15:04:05"), scriptName)
-		outputStartMsg := "--- Script Output Start ---\n"
-
-		log.Print(startMsg)
-		log.Print(outputStartMsg)
-		if f != nil {
-			f.WriteString(startMsg)
-			f.WriteString(outputStartMsg)
-		}
-
-		cmd := exec.Command("/bin/bash", script)
-
-		// Set environment variables for the script
-		cmd.Env = os.Environ()
-		cmd.Env = append(cmd.Env, fmt.Sprintf("TRAFFIC_INTERFACE=%s", d.networkIface))
-		cmd.Env = append(cmd.Env, fmt.Sprintf("TRAFFIC_THRESHOLD=%f", d.threshold))
-		cmd.Env = append(cmd.Env, fmt.Sprintf("TRAFFIC_GUARD_CURRENT_TX=%d", currentTxBytes))
-		if d.volume > 0 {
-			// Convert bytes back to human-readable format
-			volumeStr := formatVolume(d.volume)
-			cmd.Env = append(cmd.Env, fmt.Sprintf("TRAFFIC_VOLUME=%s", volumeStr))
-		}
-
-		output, err := cmd.CombinedOutput()
-
-		// Print and save script output
-		if len(output) > 0 {
-			log.Printf("%s", string(output))
-			if f != nil {
-				f.WriteString(string(output))
-				if !strings.HasSuffix(string(output), "\n") {
-					f.WriteString("\n")
-				}
-			}
-		}
-
-		outputEndMsg := "--- Script Output End ---\n"
-		log.Print(outputEndMsg)
-		if f != nil {
-			f.WriteString(outputEndMsg)
-		}
-
-		if err != nil {
-			errMsg := fmt.Sprintf("[%s] ❌ Error executing %s: %v\n\n",
-				time.Now().Format("2006-01-02 15:04:05"), scriptName, err)
-			log.Print(errMsg)
-			if f != nil {
-				f.WriteString(errMsg)
-			}
-			continue
-		}
-
-		successMsg := fmt.Sprintf("[%s] ✓ Successfully executed: %s\n\n",
-			time.Now().Format("2006-01-02 15:04:05"), scriptName)
-		log.Print(successMsg)
-		if f != nil {
-			f.WriteString(successMsg)
-		}
-	}
-
-	completionMsg := fmt.Sprintf("\n%s\n[%s] All action scripts completed\n%s\n\n",
-		separator, time.Now().Format("2006-01-02 15:04:05"), separator)
-	log.Print(completionMsg)
-	if f != nil {
-		f.WriteString(completionMsg)
-	}
-
-	return nil
-}
-
-func formatVolume(bytes uint64) string {
-	const (
-		TB = 1024 * 1024 * 1024 * 1024
-		GB = 1024 * 1024 * 1024
-		MB = 1024 * 1024
-	)
-
-	if bytes >= TB {
-		return fmt.Sprintf("%.0fT", float64(bytes)/float64(TB))
-	} else if bytes >= GB {
-		return fmt.Sprintf("%.0fG", float64(bytes)/float64(GB))
-	} else if bytes >= MB {
-		return fmt.Sprintf("%.0fM", float64(bytes)/float64(MB))
-	}
-	return fmt.Sprintf("%d", bytes)
-}
-
-func parseVolume(volumeStr string) (uint64, error) {
-	volumeStr = strings.ToUpper(strings.TrimSpace(volumeStr))
-
-	var multiplier uint64
-	var numStr string
-
-	if strings.HasSuffix(volumeStr, "T") || strings.HasSuffix(volumeStr, "TB") {
-		multiplier = 1024 * 1024 * 1024 * 1024
-		numStr = strings.TrimSuffix(strings.TrimSuffix(volumeStr, "TB"), "T")
-	} else if strings.HasSuffix(volumeStr, "G") || strings.HasSuffix(volumeStr, "GB") {
-		multiplier = 1024 * 1024 * 1024
-		numStr = strings.TrimSuffix(strings.TrimSuffix(volumeStr, "GB"), "G")
-	} else if strings.HasSuffix(volumeStr, "M") || strings.HasSuffix(volumeStr, "MB") {
-		multiplier = 1024 * 1024
-		numStr = strings.TrimSuffix(strings.TrimSuffix(volumeStr, "MB"), "M")
-	} else {
-		return 0, fmt.Errorf("invalid volume format (use T, TB, G, GB, M, MB): %s", volumeStr)
-	}
-
-	num, err := strconv.ParseFloat(numStr, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid number in volume: %w", err)
-	}
-
-	return uint64(num * float64(multiplier)), nil
+	return d.getActionExecutor().ExecuteActions(d.dataFile, d.actionsDir, d.networkIface, currentTxBytes, d.threshold, d.volume)
 }

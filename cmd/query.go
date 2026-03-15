@@ -3,8 +3,10 @@ package cmd
 import (
 	"fmt"
 	"log"
+	"sort"
 	"time"
 
+	"github.com/dh-kam/traffic-guard/internal/i18n"
 	"github.com/dh-kam/traffic-guard/internal/storage"
 
 	"github.com/spf13/cobra"
@@ -27,31 +29,22 @@ var queryCmd = &cobra.Command{
 		}
 
 		if len(data.Records) == 0 {
-			fmt.Println("No traffic records found")
+			fmt.Println(i18n.T("cmd.query.no_records"))
 			return
 		}
 
 		now := time.Now()
-		monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		summary := storage.SummarizeRecordsForInterface(data.Records, cfg.NetworkInterface, now)
+		filteredRecords := storage.FilterRecordsByInterface(data.Records, cfg.NetworkInterface)
 
-		var totalBytes uint64
-		var monthBytes uint64
-		var monthRecords int
+		fmt.Println(i18n.T("cmd.query.header"))
+		fmt.Printf(i18n.T("cmd.query.data_file")+"\n", cfg.DataFile)
+		fmt.Printf(i18n.T("cmd.query.interface")+"\n", cfg.NetworkInterface)
+		fmt.Printf(i18n.T("cmd.query.total_records")+"\n\n", summary.TotalRecords)
 
-		fmt.Println("=== Traffic Statistics ===")
-		fmt.Printf("Data file: %s\n", cfg.DataFile)
-		fmt.Printf("Total records: %d\n\n", len(data.Records))
-
-		for _, record := range data.Records {
-			totalBytes += record.BytesSent
-
-			if record.StartTime.After(monthStart) || record.StartTime.Equal(monthStart) {
-				monthBytes += record.BytesSent
-				monthRecords++
-			}
-
+		for _, record := range filteredRecords {
 			if !monthOnly {
-				fmt.Printf("[%s ~ %s] %s: %.2f MB\n",
+				fmt.Printf(i18n.T("cmd.query.record_row")+"\n",
 					record.StartTime.Format("2006-01-02 15:04"),
 					record.EndTime.Format("2006-01-02 15:04"),
 					record.Interface,
@@ -63,19 +56,28 @@ var queryCmd = &cobra.Command{
 			fmt.Println()
 		}
 
-		fmt.Printf("Total traffic (all time): %.2f GB (%d bytes)\n",
-			float64(totalBytes)/(1024*1024*1024), totalBytes)
-		fmt.Printf("Current month (%s): %.2f GB (%d bytes, %d records)\n",
+		fmt.Printf(i18n.T("cmd.query.total_traffic_all")+"\n",
+			float64(summary.TotalBytes)/(1024*1024*1024), summary.TotalBytes)
+		fmt.Printf(i18n.T("cmd.query.current_month")+"\n",
 			now.Format("2006-01"),
-			float64(monthBytes)/(1024*1024*1024),
-			monthBytes,
-			monthRecords)
+			float64(summary.MonthBytes)/(1024*1024*1024),
+			summary.MonthBytes,
+			storage.CountRecordsForInterfaceSince(data.Records, cfg.NetworkInterface, time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())))
 
-		firstRecord := data.Records[0]
-		lastRecord := data.Records[len(data.Records)-1]
-		fmt.Printf("Monitoring period: %s ~ %s\n",
-			firstRecord.StartTime.Format("2006-01-02 15:04"),
-			lastRecord.EndTime.Format("2006-01-02 15:04"))
+		if len(filteredRecords) > 0 {
+			// Sort records by start time to find true first/last
+			sortedRecords := make([]storage.TrafficRecord, len(filteredRecords))
+			copy(sortedRecords, filteredRecords)
+			sort.Slice(sortedRecords, func(i, j int) bool {
+				return sortedRecords[i].StartTime.Before(sortedRecords[j].StartTime)
+			})
+
+			firstRecord := sortedRecords[0]
+			lastRecord := sortedRecords[len(sortedRecords)-1]
+			fmt.Printf(i18n.T("cmd.query.monitoring_period")+"\n",
+				firstRecord.StartTime.Format("2006-01-02 15:04"),
+				lastRecord.EndTime.Format("2006-01-02 15:04"))
+		}
 	},
 }
 

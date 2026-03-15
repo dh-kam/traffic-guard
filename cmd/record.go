@@ -1,9 +1,9 @@
 package cmd
 
 import (
-	"log"
 	"time"
 
+	"github.com/dh-kam/traffic-guard/internal/i18n"
 	"github.com/dh-kam/traffic-guard/internal/recorder"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -21,12 +21,12 @@ var recordCmd = &cobra.Command{
 
 		duration, err := time.ParseDuration(durationStr)
 		if err != nil {
-			log.Fatalf("Invalid duration: %v", err)
+			fatalf(i18n.T("cmd.record.invalid_duration"), err)
 		}
 
 		interval, err := time.ParseDuration(intervalStr)
 		if err != nil {
-			log.Fatalf("Invalid interval: %v", err)
+			fatalf(i18n.T("cmd.record.invalid_interval"), err)
 		}
 
 		// Use viper to get global flags/config
@@ -41,8 +41,8 @@ var recordCmd = &cobra.Command{
 			Interface:      iface,
 		}
 
-		if err := recorder.RecordTraffic(config); err != nil {
-			log.Fatalf("Recording failed: %v", err)
+		if err := recordTraffic(config); err != nil {
+			fatalf(i18n.T("cmd.record.recording_failed"), err)
 		}
 	},
 }

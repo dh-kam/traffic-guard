@@ -42,3 +42,4 @@ Thumbs.db
 /tmp/
 test_*.go
 test_*.json
+.session_key

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Traffic Guard Dashboard</title>
+    <link rel="icon" type="image/x-icon" href="/resources/favicon.ico">
+    <link rel="icon" type="image/png" sizes="32x32" href="/resources/favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="16x16" href="/resources/favicon-16x16.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="/resources/apple-touch-icon.png">
+    <link rel="manifest" href="/resources/site.webmanifest">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@500&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/assets/dashboard.css">
+    <script src="https://cdn.jsdelivr.net/npm/apexcharts"></script>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js"></script>
+    <script src="/assets/dashboard.js" defer></script>
+</head>
+<body>
+    {{if .User}}
+    <div class="user-chip">
+        <span>{{.User.ProviderIcon}} {{.User.Name}}</span>
+        <a href="/logout" class="logout-link">Logout</a>
+    </div>
+    {{end}}
+    <div class="container">
+        <div class="header">
+            <img src="/resources/traffic_guard.png" alt="Traffic Guard Logo" class="header-logo">
+            <h1 id="dashboard-title">Traffic Guard Dashboard</h1>
+            <p>Network Traffic Monitoring</p>
+            <div id="slack-badge" class="slack-badge-container">
+                <span class="slack-badge">
+                    <svg viewBox="0 0 24 24" fill="white">
+                        <path d="M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zM18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z"/>
+                    </svg>
+                    Slack Enabled
+                </span>
+            </div>
+        </div>
+
+        <div class="stats" id="stats">
+            <div class="stat-card"><div class="stat-label">Today</div><div class="stat-value">--</div></div>
+            <div class="stat-card"><div class="stat-label">Current Month</div><div class="stat-value">--</div></div>
+            <div class="stat-card"><div class="stat-label">Total Traffic</div><div class="stat-value">--</div></div>
+            <div class="stat-card" id="total-records-card">
+                <div class="stat-label">Total Records</div>
+                <div class="stat-value">--</div>
+                <div id="recent-popup">
+                    <div class="recent-popup-title">Recent 5 Measurements</div>
+                    <div id="recent-list"></div>
+                </div>
+            </div>
+            <div class="stat-card"><div class="stat-label">Last Update</div><div class="stat-value stat-value-compact">--</div></div>
+        </div>
+
+        <div class="chart-card"><div class="chart-title">Monthly Cumulative Traffic</div><div id="timeSeriesChart"></div></div>
+        <div class="chart-card"><div class="chart-title">Daily Traffic</div><div id="dailyChart"></div></div>
+
+        <div id="actions-log-container">
+            <div class="log-title">🚨 Action Execution Log</div>
+            <div id="terminal"></div>
+        </div>
+    </div>
+
+    <button class="refresh-btn" onclick="loadData()" title="Refresh">🔄</button>
+</body>
+</html>

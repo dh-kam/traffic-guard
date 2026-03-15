@@ -1,18 +1,21 @@
 package storage
 
 import (
-	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
-	"sync"
 	"time"
 )
 
-var dataMu sync.RWMutex
+// Data compaction constants
+const (
+	compactionRecentDays    = 2  // Days to keep records at full resolution
+	compactionOldMonths     = 2  // Months after which to aggregate to monthly
+	compactionMidtermMins   = 30 // Minutes for midterm aggregation intervals
+)
 
-// ensureDataDir creates the directory for the data file if it doesn't exist
+// ensureDataDir creates the directory for the data file if it doesn't exist.
 func ensureDataDir(dataFile string) error {
 	dir := filepath.Dir(dataFile)
 	if dir == "." || dir == "" {
@@ -36,32 +39,19 @@ type TrafficData struct {
 }
 
 func LoadData(dataFile string) (*TrafficData, error) {
-	dataMu.RLock()
-	defer dataMu.RUnlock()
-
-	return loadDataNoLock(dataFile)
+	return currentBackend().LoadData(dataFile)
 }
 
-func loadDataNoLock(dataFile string) (*TrafficData, error) {
-	file, err := os.ReadFile(dataFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return &TrafficData{Records: []TrafficRecord{}}, nil
-		}
-		return nil, err
-	}
+func SaveRecord(dataFile string, record TrafficRecord, systemBytes uint64, measuredTime time.Time) error {
+	return currentBackend().SaveRecord(dataFile, record, systemBytes, measuredTime)
+}
 
-	// Handle empty file
-	if len(file) == 0 {
-		return &TrafficData{Records: []TrafficRecord{}}, nil
-	}
+func SaveBaseline(dataFile string, systemBytes uint64, measuredTime time.Time) error {
+	return currentBackend().SaveBaseline(dataFile, systemBytes, measuredTime)
+}
 
-	var data TrafficData
-	if err := json.Unmarshal(file, &data); err != nil {
-		return nil, err
-	}
-
-	return &data, nil
+func SaveData(dataFile string, data *TrafficData) error {
+	return currentBackend().SaveData(dataFile, data)
 }
 
 func writeDataAtomic(dataFile string, content []byte, perm os.FileMode) error {
@@ -105,25 +95,35 @@ func writeDataAtomic(dataFile string, content []byte, perm os.FileMode) error {
 	return nil
 }
 
-func SaveRecord(dataFile string, record TrafficRecord, systemBytes uint64, measuredTime time.Time) error {
-	// Ensure data directory exists
-	if err := ensureDataDir(dataFile); err != nil {
-		return err
+func cloneTrafficData(data *TrafficData) *TrafficData {
+	if data == nil {
+		return nil
 	}
 
-	dataMu.Lock()
-	defer dataMu.Unlock()
-
-	data, err := loadDataNoLock(dataFile)
-	if err != nil {
-		return err
+	cloned := *data
+	if len(data.Records) == 0 {
+		cloned.Records = []TrafficRecord{}
+		return &cloned
 	}
 
+	cloned.Records = append([]TrafficRecord(nil), data.Records...)
+	return &cloned
+}
+
+func newBaselineData(systemBytes uint64, measuredTime time.Time) *TrafficData {
+	return &TrafficData{
+		Records:           []TrafficRecord{},
+		LastSystemBytes:   systemBytes,
+		LastMeasuredTime:  measuredTime,
+		LastCompactionDay: time.Time{},
+	}
+}
+
+func appendRecordAndCompact(data *TrafficData, record TrafficRecord, systemBytes uint64, measuredTime time.Time) {
 	data.Records = append(data.Records, record)
 	data.LastSystemBytes = systemBytes
 	data.LastMeasuredTime = measuredTime
 
-	// Check if we need to compact (day or month changed)
 	shouldCompact := false
 	currentDay := time.Date(
 		measuredTime.Year(),
@@ -134,10 +134,8 @@ func SaveRecord(dataFile string, record TrafficRecord, systemBytes uint64, measu
 	)
 
 	if data.LastCompactionDay.IsZero() {
-		// First time - set initial compaction day
 		data.LastCompactionDay = currentDay
 	} else if !currentDay.Equal(data.LastCompactionDay) {
-		// Day has changed - time to compact
 		shouldCompact = true
 	}
 
@@ -147,7 +145,6 @@ func SaveRecord(dataFile string, record TrafficRecord, systemBytes uint64, measu
 		recordsAfter := len(data.Records)
 		data.LastCompactionDay = currentDay
 
-		// Log compaction results
 		if recordsBefore != recordsAfter {
 			log.Printf("📦 Data compaction performed:")
 			log.Printf("   Records before: %d", recordsBefore)
@@ -157,87 +154,48 @@ func SaveRecord(dataFile string, record TrafficRecord, systemBytes uint64, measu
 				float64(recordsBefore-recordsAfter)/float64(recordsBefore)*100)
 		}
 	}
-
-	jsonData, err := json.MarshalIndent(data, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return writeDataAtomic(dataFile, jsonData, 0644)
 }
 
-func SaveBaseline(dataFile string, systemBytes uint64, measuredTime time.Time) error {
-	// Ensure data directory exists
-	if err := ensureDataDir(dataFile); err != nil {
-		return err
-	}
-
-	dataMu.Lock()
-	defer dataMu.Unlock()
-
-	data := &TrafficData{
-		Records:           []TrafficRecord{},
-		LastSystemBytes:   systemBytes,
-		LastMeasuredTime:  measuredTime,
-		LastCompactionDay: time.Time{},
-	}
-
-	jsonData, err := json.MarshalIndent(data, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return writeDataAtomic(dataFile, jsonData, 0644)
-}
-
-// CompactRecords aggregates old records to reduce data size
-// - Records older than 2 days: aggregate to 30-minute intervals
-// - Records from 2 months ago: aggregate entire month to 1 record
+// CompactRecords aggregates old records to reduce data size.
+// - Records older than compactionRecentDays: aggregate to compactionMidtermMins intervals
+// - Records from compactionOldMonths ago: aggregate entire month to 1 record
 func CompactRecords(records []TrafficRecord) []TrafficRecord {
 	if len(records) == 0 {
 		return records
 	}
 
 	now := time.Now()
-	twoDaysAgo := now.AddDate(0, 0, -2)
-	twoMonthsAgo := now.AddDate(0, -2, 0)
+	recentThreshold := now.AddDate(0, 0, -compactionRecentDays)
+	oldThreshold := now.AddDate(0, -compactionOldMonths, 0)
 
-	var recent []TrafficRecord                           // Last 2 days - keep original 1-min intervals
-	var midterm []TrafficRecord                          // 2 days ~ 2 months ago - 30-min intervals
-	var oldMonthlyMap = make(map[string][]TrafficRecord) // Group by month
+	var recent []TrafficRecord
+	var midterm []TrafficRecord
+	var oldMonthlyMap = make(map[string][]TrafficRecord)
 
-	// Sort records by start time
 	sort.Slice(records, func(i, j int) bool {
 		return records[i].StartTime.Before(records[j].StartTime)
 	})
 
-	// Categorize records
 	for _, record := range records {
-		if record.StartTime.After(twoDaysAgo) {
-			// Recent: keep as-is
+		if record.StartTime.After(recentThreshold) {
 			recent = append(recent, record)
-		} else if record.StartTime.After(twoMonthsAgo) {
-			// Midterm: will aggregate to 30-min intervals
+		} else if record.StartTime.After(oldThreshold) {
 			midterm = append(midterm, record)
 		} else {
-			// Old: will aggregate by month
 			monthKey := record.StartTime.Format("2006-01")
 			oldMonthlyMap[monthKey] = append(oldMonthlyMap[monthKey], record)
 		}
 	}
 
-	// Aggregate midterm records to 30-minute intervals
 	midtermBefore := len(midterm)
 	aggregated30min := aggregate30MinuteIntervals(midterm)
 
-	// Aggregate old records to monthly
 	oldBefore := 0
 	for _, records := range oldMonthlyMap {
 		oldBefore += len(records)
 	}
 	aggregatedMonthly := aggregateMonthly(oldMonthlyMap)
 
-	// Log compaction details if any aggregation occurred
 	if midtermBefore > 0 || oldBefore > 0 {
 		log.Printf("   Compaction breakdown:")
 		log.Printf("     - Recent (last 2 days): %d records kept as-is", len(recent))
@@ -251,7 +209,6 @@ func CompactRecords(records []TrafficRecord) []TrafficRecord {
 		}
 	}
 
-	// Combine all: monthly + 30-min + recent
 	result := make([]TrafficRecord, 0, len(aggregatedMonthly)+len(aggregated30min)+len(recent))
 	result = append(result, aggregatedMonthly...)
 	result = append(result, aggregated30min...)
@@ -260,7 +217,6 @@ func CompactRecords(records []TrafficRecord) []TrafficRecord {
 	return result
 }
 
-// aggregate30MinuteIntervals combines records into 30-minute buckets
 func aggregate30MinuteIntervals(records []TrafficRecord) []TrafficRecord {
 	if len(records) == 0 {
 		return records
@@ -269,21 +225,17 @@ func aggregate30MinuteIntervals(records []TrafficRecord) []TrafficRecord {
 	buckets := make(map[string][]TrafficRecord)
 
 	for _, record := range records {
-		// Round down to 30-minute interval
 		year, month, day := record.StartTime.Date()
 		hour := record.StartTime.Hour()
 		minute := record.StartTime.Minute()
-
-		// Calculate 30-minute bucket (0 or 30)
-		bucketMinute := (minute / 30) * 30
+		bucketMinute := (minute / compactionMidtermMins) * compactionMidtermMins
 
 		bucketTime := time.Date(year, month, day, hour, bucketMinute, 0, 0, record.StartTime.Location())
-		bucketKey := bucketTime.Format("2006-01-02T15:04")
+		bucketKey := bucketTime.Format("2006-01-02T15:04") + "|" + record.Interface
 
 		buckets[bucketKey] = append(buckets[bucketKey], record)
 	}
 
-	// Create aggregated records
 	var result []TrafficRecord
 	for _, bucketRecords := range buckets {
 		if len(bucketRecords) == 0 {
@@ -307,7 +259,6 @@ func aggregate30MinuteIntervals(records []TrafficRecord) []TrafficRecord {
 		})
 	}
 
-	// Sort by start time
 	sort.Slice(result, func(i, j int) bool {
 		return result[i].StartTime.Before(result[j].StartTime)
 	})
@@ -315,11 +266,18 @@ func aggregate30MinuteIntervals(records []TrafficRecord) []TrafficRecord {
 	return result
 }
 
-// aggregateMonthly combines all records from each month into one record
 func aggregateMonthly(monthlyMap map[string][]TrafficRecord) []TrafficRecord {
+	groupedByMonthAndInterface := make(map[string][]TrafficRecord)
+	for monthKey, records := range monthlyMap {
+		for _, record := range records {
+			key := monthKey + "|" + record.Interface
+			groupedByMonthAndInterface[key] = append(groupedByMonthAndInterface[key], record)
+		}
+	}
+
 	var result []TrafficRecord
 
-	for _, monthRecords := range monthlyMap {
+	for _, monthRecords := range groupedByMonthAndInterface {
 		if len(monthRecords) == 0 {
 			continue
 		}
@@ -341,7 +299,6 @@ func aggregateMonthly(monthlyMap map[string][]TrafficRecord) []TrafficRecord {
 		})
 	}
 
-	// Sort by start time
 	sort.Slice(result, func(i, j int) bool {
 		return result[i].StartTime.Before(result[j].StartTime)
 	})

@@ -1,16 +1,15 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"math/rand"
-	"os"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/dh-kam/traffic-guard/internal/i18n"
 	"github.com/dh-kam/traffic-guard/internal/storage"
+	"github.com/dh-kam/traffic-guard/internal/units"
 
 	"github.com/spf13/cobra"
 )
@@ -29,17 +28,17 @@ func init() {
 func runGenerateRandom(cmd *cobra.Command, args []string) {
 	cfg := GetConfig()
 
-	log.Println("Starting random traffic data generation...")
-	log.Printf("Interface: %s", cfg.NetworkInterface)
-	log.Printf("Data file: %s", cfg.DataFile)
+	log.Println(i18n.T("cmd.generate.starting"))
+	log.Printf(i18n.T("cmd.generate.interface"), cfg.NetworkInterface)
+	log.Printf(i18n.T("cmd.generate.data_file"), cfg.DataFile)
 
 	// Parse volume string to bytes
-	volumeBytes, err := parseVolumeString(cfg.Volume)
+	volumeBytes, err := units.ParseVolume(cfg.Volume)
 	if err != nil || volumeBytes == 0 {
-		log.Fatal("TRAFFIC_VOLUME must be set for realistic data generation (e.g., --volume 500G)")
+		log.Fatal(i18n.T("cmd.generate.volume_required"))
 	}
 
-	log.Printf("Target volume: %d bytes (%.2f GB)", volumeBytes, float64(volumeBytes)/(1024*1024*1024))
+	log.Printf(i18n.T("cmd.generate.target_volume"), volumeBytes, float64(volumeBytes)/(1024*1024*1024))
 
 	// Generate data for last 2 months
 	now := time.Now()
@@ -50,14 +49,14 @@ func runGenerateRandom(cmd *cobra.Command, args []string) {
 
 	records := generateRealisticTraffic(cfg.NetworkInterface, startTime, now, monthlyTarget)
 
-	log.Printf("Generated %d records", len(records))
+	log.Printf(i18n.T("cmd.generate.generated_records"), len(records))
 
 	// Calculate total traffic
 	var totalBytes uint64
 	for _, record := range records {
 		totalBytes += record.BytesSent
 	}
-	log.Printf("Total traffic: %.2f GB", float64(totalBytes)/(1024*1024*1024))
+	log.Printf(i18n.T("cmd.generate.total_traffic"), float64(totalBytes)/(1024*1024*1024))
 
 	// Save to file
 	data := storage.TrafficData{
@@ -67,16 +66,11 @@ func runGenerateRandom(cmd *cobra.Command, args []string) {
 		LastCompactionDay: now,
 	}
 
-	jsonData, err := json.MarshalIndent(data, "", "  ")
-	if err != nil {
-		log.Fatalf("Failed to marshal data: %v", err)
+	if err := storage.SaveData(cfg.DataFile, &data); err != nil {
+		log.Fatalf(i18n.T("cmd.generate.failed_write"), err)
 	}
 
-	if err := os.WriteFile(cfg.DataFile, jsonData, 0644); err != nil {
-		log.Fatalf("Failed to write file: %v", err)
-	}
-
-	log.Printf("Successfully generated data to %s", cfg.DataFile)
+	log.Printf(i18n.T("cmd.generate.success"), cfg.DataFile)
 
 	// Print statistics
 	printStatistics(records, now)
@@ -215,24 +209,24 @@ func printStatistics(records []storage.TrafficRecord, now time.Time) {
 	}
 
 	fmt.Println("\n" + strings.Repeat("=", 70))
-	fmt.Println("                    GENERATED DATA STATISTICS")
+	fmt.Printf("%24s\n", i18n.T("cmd.generate.statistics_title"))
 	fmt.Println(strings.Repeat("=", 70))
 
 	// Monthly totals
-	fmt.Println("\nMonthly Totals:")
+	fmt.Println("\n" + i18n.T("cmd.generate.monthly_totals"))
 	for month, total := range monthlyStats {
-		fmt.Printf("  %s: %.2f GB (%d records)\n",
+		fmt.Printf(i18n.T("cmd.generate.monthly_row")+"\n",
 			month,
 			float64(total)/(1024*1024*1024),
 			countRecordsByMonth(records, month))
 	}
 
 	// Current month daily breakdown (last 7 days)
-	fmt.Println("\nLast 7 Days:")
+	fmt.Println("\n" + i18n.T("cmd.generate.last_7_days"))
 	for i := 6; i >= 0; i-- {
 		day := now.AddDate(0, 0, -i).Format("2006-01-02")
 		if total, exists := dailyStats[day]; exists {
-			fmt.Printf("  %s: %.2f MB\n", day, float64(total)/(1024*1024))
+			fmt.Printf(i18n.T("cmd.generate.day_row")+"\n", day, float64(total)/(1024*1024))
 		}
 	}
 
@@ -245,7 +239,7 @@ func printStatistics(records []storage.TrafficRecord, now time.Time) {
 			peakDay = day
 		}
 	}
-	fmt.Printf("\nPeak Traffic Day: %s (%.2f MB)\n", peakDay, float64(peakTraffic)/(1024*1024))
+	fmt.Printf(i18n.T("cmd.generate.peak_day")+"\n", peakDay, float64(peakTraffic)/(1024*1024))
 
 	fmt.Println(strings.Repeat("=", 70) + "\n")
 }
@@ -258,31 +252,4 @@ func countRecordsByMonth(records []storage.TrafficRecord, month string) int {
 		}
 	}
 	return count
-}
-
-func parseVolumeString(volumeStr string) (uint64, error) {
-	volumeStr = strings.ToUpper(strings.TrimSpace(volumeStr))
-
-	var multiplier uint64
-	var numStr string
-
-	if strings.HasSuffix(volumeStr, "T") || strings.HasSuffix(volumeStr, "TB") {
-		multiplier = 1024 * 1024 * 1024 * 1024
-		numStr = strings.TrimSuffix(strings.TrimSuffix(volumeStr, "TB"), "T")
-	} else if strings.HasSuffix(volumeStr, "G") || strings.HasSuffix(volumeStr, "GB") {
-		multiplier = 1024 * 1024 * 1024
-		numStr = strings.TrimSuffix(strings.TrimSuffix(volumeStr, "GB"), "G")
-	} else if strings.HasSuffix(volumeStr, "M") || strings.HasSuffix(volumeStr, "MB") {
-		multiplier = 1024 * 1024
-		numStr = strings.TrimSuffix(strings.TrimSuffix(volumeStr, "MB"), "M")
-	} else {
-		return 0, fmt.Errorf("invalid volume format (use T, TB, G, GB, M, MB): %s", volumeStr)
-	}
-
-	num, err := strconv.ParseFloat(numStr, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid number in volume: %w", err)
-	}
-
-	return uint64(num * float64(multiplier)), nil
 }

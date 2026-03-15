@@ -168,9 +168,15 @@ Options available for all commands:
 - `--interface <name>`: Network interface to monitor (default: `eth0`)
 - `--interval <duration>`: Measurement interval (default: `1m`, examples: `5m`, `30s`)
 - `--data-file <path>`: Data file path (default: `data/traffic.json`)
+- `--storage-backend <name>`: Storage backend (default: `json`, available: `json`, `journal`, `memory`)
+- `--journal-snapshot-threshold <count>`: Number of journaled writes before `journal` backend folds them into the snapshot (default: `256`)
 - `--actions-dir <path>`: Action scripts directory (default: `actions.d`)
 - `--threshold <float>`: Traffic threshold (0.0-1.0, env: `TRAFFIC_THRESHOLD`)
 - `--volume <size>`: Monthly maximum traffic (examples: `5T`, `500G`, env: `TRAFFIC_VOLUME`)
+- `--lang <code>`: UI language code (default: `en`, env: `TRAFFIC_LANG`, supported: `en,ja,ko,zh,es,de,fr,ru,hi`)
+- `--pprof <listen-addr>`: Enable runtime profiler endpoint on the given address (example: `127.0.0.1:6060`, env: `TRAFFIC_PPROF`)
+
+`i18n` 번역 리소스는 실행 시점에도 `TRAFFIC_LOCALES_DIR` 경로의 JSON을 오버레이 로드합니다.
 
 ### 1. Daemon Mode (Background Monitoring)
 
@@ -190,17 +196,22 @@ TRAFFIC_THRESHOLD=0.8 TRAFFIC_VOLUME=5T ./traffic-guard daemon
 Real-time traffic monitoring dashboard:
 
 ```bash
-# Basic execution (port 8080)
+# Basic execution (localhost only, port 8080)
 ./traffic-guard web
 
 # Custom port
-./traffic-guard web --addr :3000
+./traffic-guard web --addr 127.0.0.1:3000
+
+# Expose remotely on purpose
+./traffic-guard web --addr 0.0.0.0:8080
 
 # All options combined
-./traffic-guard web --addr :8080 --interface eth0 --interval 1m
+./traffic-guard web --addr 127.0.0.1:8080 --interface eth0 --interval 1m
 ```
 
 Access via browser: `http://localhost:8080`
+
+Remote exposure should be explicit. If you bind to `0.0.0.0`, configure OAuth or place the service behind a trusted reverse proxy.
 
 **Dashboard Features:**
 - 📈 Time-series traffic graphs (ApexCharts Area Chart)
@@ -232,6 +243,39 @@ Query only this month's cumulative traffic:
 ```bash
 ./traffic-guard version
 ```
+
+### 5. Storage Configuration
+
+Show the active backend, current tuning, and registered implementations:
+
+```bash
+./traffic-guard storage
+```
+
+Validate the current backend and on-disk storage state:
+
+```bash
+./traffic-guard storage validate
+```
+
+Migrate data from the configured backend to a different one:
+
+```bash
+./traffic-guard storage migrate --to journal --dry-run
+./traffic-guard storage migrate --to json --backup
+./traffic-guard storage migrate --to journal
+./traffic-guard storage migrate --from-backend json --to journal --from-file /var/lib/traffic-guard/traffic.json
+./traffic-guard storage migrate --to json --from-file /var/lib/traffic-guard/traffic.json --to-file /tmp/traffic.json
+./traffic-guard storage rollback --manifest /var/lib/traffic-guard/traffic.json.migration-20260315T120000Z.manifest.json
+```
+
+For detailed architecture and behavior of the storage subsystem, see:
+
+- [Storage Architecture Guide](docs/storage-architecture.md)
+
+For end-to-end runtime behavior and sequence examples, see:
+
+- [Runtime Behavior](docs/system-flow.md)
 
 ### Help
 
@@ -329,8 +373,9 @@ Static file serving (favicon, logo, etc.)
   --interface eth0 \
   --interval 1m \
   --data-file /var/lib/traffic-guard/data.json \
+  --storage-backend json \
   --actions-dir /etc/traffic-guard/actions.d \
-  --addr :8080
+  --addr 127.0.0.1:8080
 ```
 
 ### Environment Variables
@@ -339,6 +384,10 @@ The following environment variables are supported:
 
 - `TRAFFIC_THRESHOLD`: Traffic threshold (0.0 ~ 1.0)
 - `TRAFFIC_VOLUME`: Monthly maximum traffic volume (examples: 5T, 500G, 50000M)
+- `TRAFFIC_STORAGE_BACKEND`: Storage backend (`json`, `journal`, or `memory`)
+- `TRAFFIC_JOURNAL_SNAPSHOT_THRESHOLD`: Snapshot threshold for `journal` backend
+- `TRAFFIC_PPROF`: Runtime pprof listen address (for example: `127.0.0.1:6060`)
+- `TRAFFIC_LOCALES_DIR`: Optional folder containing locale JSON overrides (for runtime i18n extension)
 
 **Priority**: CLI flags > Environment variables > Default values
 
@@ -346,8 +395,16 @@ The following environment variables are supported:
 # Environment variable usage example
 export TRAFFIC_THRESHOLD=0.8
 export TRAFFIC_VOLUME=5T
+export TRAFFIC_STORAGE_BACKEND=json
+export TRAFFIC_JOURNAL_SNAPSHOT_THRESHOLD=256
 ./traffic-guard daemon
 ```
+
+### Storage Backend Selection
+
+- `json`: simplest and most transparent. Good default for small datasets and direct file inspection.
+- `journal`: snapshot + append-only sidecar log. Better fit when writes are frequent and full-file rewrites start to dominate. Tune fold-in cadence with `--journal-snapshot-threshold`.
+- `memory`: process-local ephemeral backend for tests, demos, and short-lived runs. Data does not survive restart.
 
 ## Execution Modes
 
@@ -360,7 +417,7 @@ The program runs in 3 modes via Cobra CLI:
 
 2. **Web Mode**: Runs dashboard and API server + traffic measurement
    ```bash
-   ./traffic-guard web --addr :8080
+   ./traffic-guard web --addr 127.0.0.1:8080
    ```
 
 3. **Query Mode**: Query statistics via CLI
